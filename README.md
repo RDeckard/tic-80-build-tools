@@ -98,6 +98,8 @@ When config variants exist, `bundle` emits one artifact per config:
 - Base: `mygame.lua` (or `carts/mygame-<timestamp>.lua`) with `config.lua` if present
 - Variant: `mygame.local.lua` (or `carts/mygame.local-<timestamp>.lua`) for `config.local.lua`
 
+**Editing assets in a variant?** Save both carts first. Running `bin/bundle -f mygame.local.lua` copies its sprites, maps and sounds to every variant, including the base cart, while keeping each configuration. Assets are overwritten without merging.
+
 > [!TIP]
 > When you first run the script, if `bundle.txt` doesn't exist, it will create a template for you with examples. Make sure to list your files in dependency order (utilities first, main game logic last).
 > Keep `config.lua` and `config.<env>.lua` files out of `bundle.txt`; they are preloaded automatically.
@@ -145,6 +147,8 @@ bin/build cleanup
 > [!NOTE]
 > With TIC-80 Pro, sources are excluded by default for smaller file sizes. Use `-s` to include them. The free version always includes sources.
 
+`build` uses `linuxarm` when available and keeps the `-rpi` filename. If a target fails to load, export or zip, the command reports the failure and exits with a nonzero status.
+
 ## Recommended Workflow
 
 This toolset is designed for a smooth, iterative development cycle:
@@ -168,8 +172,9 @@ This project is licensed under the MIT License.
 
 ## Refactor Safety Check
 
-Run the cleanup regression test after changes to `bundle` or `build`:
+Run the cleanup and export tests after changes to `bundle` or `build`:
 
 ```sh
 bin/test_cleanup.sh
+bin/test_exports.sh
 ```

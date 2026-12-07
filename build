@@ -29,13 +29,6 @@ def success_exit(message)
   exit 0
 end
 
-def executable_available?(name)
-  Open3.capture3(name, '--version')
-  true
-rescue Errno::ENOENT
-  false
-end
-
 class DistCleanup
   def initialize(dir: DIST_DIR)
     @dir = dir
@@ -113,11 +106,15 @@ class TicMaker
     puts "🔎 #{build_intro(zip: zip, with_sources: with_sources)}..."
 
     ensure_dependencies!(zip: zip)
+    arm = arm_target
     output_dir = prepare_output_dir
-
+    failed = []
     EXPORT_TARGETS.each do |format, suffix|
-      export_variant(format: format, suffix: suffix, output_dir: output_dir, zip: zip, with_sources: with_sources)
+      format = arm if format == :rpi
+      ok = export_variant(format: format, suffix: suffix, output_dir: output_dir, zip: zip, with_sources: with_sources)
+      failed << format unless ok
     end
+    error_exit("Failed targets: #{failed.join(', ')}. Incomplete build in #{output_dir}") unless failed.empty?
 
     action = zip ? 'built and zipped' : 'built'
     success_exit("Successfully #{action} binaries in: #{output_dir}")
@@ -133,14 +130,23 @@ class TicMaker
   end
 
   def ensure_dependencies!(zip:)
-    unless executable_available?(@tic_executable)
-      error_exit("Could not find '#{@tic_executable}' executable. Please ensure it's in your PATH.")
-    end
+    check_executable!(@tic_executable)
+    check_executable!('zip') if zip
+  end
 
-    return unless zip
-    return if executable_available?('zip')
+  def check_executable!(name)
+    out, err, status = Open3.capture3(name, '--version')
+    return if status.success?
+    error_exit("#{name} --version failed (#{status}): #{out}#{err}")
+  rescue SystemCallError => e
+    error_exit("Cannot run #{name}: #{e.message}")
+  end
 
-    error_exit("Could not find 'zip' executable. Please ensure it's in your PATH.")
+  # TIC-80 1.4.1 calls this target linuxarm. Keep the existing -rpi filename.
+  def arm_target
+    help, err, status = Open3.capture3(@tic_executable, '--cli', '--fs', '.', '--cmd', 'help export & exit')
+    error_exit("Cannot query export targets (#{status}): #{help}#{err}") unless status.success?
+    (help + err).match?(/\blinuxarm\b/i) ? :linuxarm : :rpi
   end
 
   def prepare_output_dir
@@ -156,21 +162,32 @@ class TicMaker
 
     base_name = File.basename(@cart_path, '.*')
     base_export_path = File.join(output_dir, "#{base_name}#{suffix}")
-    files_before = Dir.glob(File.join(output_dir, '*'))
+    files_before = Dir.children(output_dir)
 
-    _stdout, stderr, status = Open3.capture3(*export_command(format: format, base_export_path: base_export_path, with_sources: with_sources))
+    stdout, stderr, status = Open3.capture3(*export_command(format: format, base_export_path: base_export_path, with_sources: with_sources))
 
-    files_after = Dir.glob(File.join(output_dir, '*'))
-    new_artifacts = files_after - files_before
+    # Only consider this target's files. Never zip or remove unrelated output.
+    stem = File.basename(base_export_path)
+    new_artifacts = (Dir.children(output_dir) - files_before)
+                    .select { |name| name == stem || name.start_with?("#{stem}.") }
+                    .map { |name| File.join(output_dir, name) }
 
-    if !status.success? || new_artifacts.empty?
-      puts "     \e[31mFailed to export for #{format.to_s.capitalize}.\e[0m"
-      puts "     \e[33mTIC-80 output:\n#{stderr}\e[0m"
-      return
+    # A failed load can still export the previous cart and return status zero.
+    output = [stdout, stderr].join("\n")
+    valid = new_artifacts.any? && new_artifacts.all? { |path| File.file?(path) && File.size?(path) }
+    cli_error = output.match?(/error:|loading error|downloading error|file not found|unknown command:|only supports binary|not exported/i)
+    unless status.success? && valid && !cli_error
+      warn "Failed to export #{format} (#{status})."
+      warn "No complete new artifact." unless valid
+      warn output
+      return false
     end
 
     puts "     - Created: #{new_artifacts.map { |path| File.basename(path) }.join(', ')}"
-    zip_artifacts(output_dir: output_dir, base_export_path: base_export_path, artifacts: new_artifacts) if zip
+    !zip || zip_artifacts(output_dir: output_dir, base_export_path: base_export_path, artifacts: new_artifacts)
+  rescue SystemCallError => e
+    warn "Export failed for #{format}: #{e.message}"
+    false
   end
 
   def export_command(format:, base_export_path:, with_sources:)
@@ -189,22 +206,23 @@ class TicMaker
   def zip_artifacts(output_dir:, base_export_path:, artifacts:)
     if artifacts.length == 1 && artifacts.first.end_with?('.zip')
       puts '     - Skipping zip for already compressed file.'
-      return
+      return true
     end
 
     zip_filename = "#{File.basename(base_export_path)}.zip"
     artifact_names = artifacts.map { |path| File.basename(path) }
 
-    _stdout, stderr, status = Open3.capture3('zip', '-r', zip_filename, *artifact_names, chdir: output_dir)
+    stdout, stderr, status = Open3.capture3('zip', '-r', zip_filename, *artifact_names, chdir: output_dir)
 
-    if status.success?
+    if status.success? && File.size?(File.join(output_dir, zip_filename))
       puts "     - Zipped:  #{zip_filename}"
       FileUtils.rm_r(artifacts)
-      return
+      return true
     end
 
-    puts "     \e[31mFailed to zip artifact(s): #{artifact_names.join(', ')}.\e[0m"
-    puts "     \e[33mZip output:\n#{stderr}\e[0m"
+    warn "Failed to zip #{artifact_names.join(', ')} (#{status})."
+    warn [stdout, stderr].join("\n")
+    false
   end
 end
 
